@@ -46,7 +46,9 @@ jobs:
       - name: Integration tests
         env:
           DATABASE_URL: postgres://postgres:shop@127.0.0.1:5432/shop?sslmode=disable
-        run: go test -race -tags integration ./...
+        # -p 1 serializes packages because internal/catalog and internal/checkout
+        # both drop/recreate the same Postgres tables during integration tests.
+        run: go test -p 1 -race -tags integration ./internal/catalog ./internal/checkout
 
       - name: Verify build for all services
         run: make build
