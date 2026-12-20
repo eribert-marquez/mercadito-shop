@@ -32,6 +32,8 @@ spec:
           labelSelector:
             matchLabels:
               app: catalog
+          matchLabelKeys:
+            - pod-template-hash
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
