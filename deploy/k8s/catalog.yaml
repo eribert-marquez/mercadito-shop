@@ -63,10 +63,12 @@ spec:
                   key: url
           resources:
             requests:
-              cpu: 100m
+              cpu: 150m
               memory: 128Mi
             limits:
-              cpu: 500m
+              # Recommend() consumes 40-80ms of CPU on one core; 500m caused
+              # 97% CFS throttling during warm-up and ~243ms p95 latency in Grafana.
+              cpu: "1"
               memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
