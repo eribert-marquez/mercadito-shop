@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-config
+data:
+  CATALOG_URL: http://catalog:8081
+  CART_URL: http://cart:8082
+  CHECKOUT_URL: http://checkout:8083
+  PAYMENTS_URL: http://payments-mock:8084
+
+  # Catalog search index warm-up kept realistic; startupProbe + readinessProbe
+  # prevent cold pods from receiving traffic until /readyz returns 200.
+  WARMUP_SECONDS: "45"
+  # Bound the in-memory LRU thumbnail cache (default 0 = unbounded -> OOMKill).
+  THUMB_CACHE_MAX_MB: "32"
+
+  # Store carts in Redis so replicas remain stateless across restarts and node loss.
+  CART_STORE: redis
+  CART_TTL: 24h
+
+  # Increase per-replica Postgres pool (default 2 starves under concurrent checkouts
+  # because transactions remain open during payment calls). Max 4 checkout replicas
+  # x 10 conns = 40 stays safely below Postgres max_connections.
+  DB_MAX_CONNS: "10"
+
+  # Flip /readyz to 503 on SIGTERM and keep serving for 10s so kube-proxy/Ingress
+  # drains endpoints before graceful HTTP shutdown (zero-downtime rollouts).
+  SHUTDOWN_DRAIN_SECONDS: "10"
+
+  # Payment provider defaults left untouched; checkout client uses bounded timeout
+  # and retries with exponential backoff to handle transient 5xx/slow responses
+  # without pinning Postgres connections for 30s.
+  PAYMENT_LATENCY_MS: "50"
+  PAYMENT_JITTER_MS: "0"
+  PAYMENT_FAILURE_RATE: "0"
+  PAYMENT_TIMEOUT_MS: "3000"
+  PAYMENT_RETRIES: "2"
+  PAYMENT_BACKOFF_MS: "100"

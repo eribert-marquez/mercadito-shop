@@ -1,0 +1,155 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: shop
+          POSTGRES_DB: shop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d shop"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -race ./...
+
+      - name: Integration tests
+        env:
+          DATABASE_URL: postgres://postgres:shop@127.0.0.1:5432/shop?sslmode=disable
+        run: go test -race -tags integration ./...
+
+      - name: Verify build for all services
+        run: make build
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [storefront, catalog, cart, checkout, payments-mock]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}/${{ matrix.service }}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build ${{ matrix.service }} image
+        run: |
+          docker build \
+            --build-arg SERVICE="${{ matrix.service }}" \
+            -t "${{ steps.meta.outputs.image }}" .
+
+      - name: Verify image size and non-root user
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          BYTES="$(docker image inspect "${IMAGE}" --format '{{.Size}}')"
+          MB="$((BYTES / 1000000))"
+          USER="$(docker image inspect "${IMAGE}" --format '{{.Config.User}}')"
+          echo "${{ matrix.service }}: ${MB} MB (user: ${USER})"
+          [ "${MB}" -lt 30 ] || { echo "Image exceeds 30 MB limit"; exit 1; }
+          case "${USER}" in ""|root|0) echo "Image runs as root"; exit 1;; esac
+
+      - name: Scan image with Trivy
+        # Pinned by commit SHA (v0.36.0) to mitigate floating-tag supply-chain risk.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Log in to GHCR and push image
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${{ steps.meta.outputs.image }}"
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [build-and-push]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    env:
+      NAMESPACE: eribert-shop
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p "${HOME}/.kube"
+          printf '%s' "${{ secrets.KUBECONFIG_SHOP_B64 }}" | base64 -d > "${HOME}/.kube/config"
+          chmod 600 "${HOME}/.kube/config"
+
+      - name: Render Kubernetes manifests with commit SHA
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_PREFIX="ghcr.io/${REPO_LOWER}"
+          mkdir -p /tmp/k8s
+          cp deploy/k8s/*.yaml /tmp/k8s/
+          for f in /tmp/k8s/*.yaml; do
+            sed -i "s|__IMAGE_PREFIX__|${IMAGE_PREFIX}|g; s|__TAG__|${GITHUB_SHA}|g" "$f"
+          done
+
+      - name: Apply ConfigMap and run idempotent database migration Job
+        run: |
+          kubectl apply -n "${NAMESPACE}" -f /tmp/k8s/configmap.yaml
+          kubectl delete job catalog-migrate -n "${NAMESPACE}" --ignore-not-found
+          kubectl apply -n "${NAMESPACE}" -f /tmp/k8s/migrate-job.yaml
+          kubectl wait --for=condition=complete job/catalog-migrate -n "${NAMESPACE}" --timeout=120s
+
+      - name: Apply workloads, autoscaling, PDBs, and Ingress
+        run: |
+          kubectl apply -n "${NAMESPACE}" \
+            -f /tmp/k8s/payments-mock.yaml \
+            -f /tmp/k8s/cart.yaml \
+            -f /tmp/k8s/catalog.yaml \
+            -f /tmp/k8s/checkout.yaml \
+            -f /tmp/k8s/storefront.yaml \
+            -f /tmp/k8s/hpa.yaml \
+            -f /tmp/k8s/pdb.yaml \
+            -f /tmp/k8s/ingress.yaml
+
+      - name: Wait for zero-downtime rollouts
+        run: |
+          kubectl rollout status deployment/payments-mock -n "${NAMESPACE}" --timeout=180s
+          kubectl rollout status deployment/cart -n "${NAMESPACE}" --timeout=180s
+          kubectl rollout status deployment/checkout -n "${NAMESPACE}" --timeout=180s
+          kubectl rollout status deployment/catalog -n "${NAMESPACE}" --timeout=240s
+          kubectl rollout status deployment/storefront -n "${NAMESPACE}" --timeout=180s
