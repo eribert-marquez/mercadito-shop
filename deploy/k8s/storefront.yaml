@@ -34,6 +34,8 @@ spec:
               app: storefront
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
       containers:
         - name: storefront
           image: __IMAGE_PREFIX__/storefront:__TAG__

@@ -15,6 +15,8 @@ spec:
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
       containers:
         - name: migrate
           image: __IMAGE_PREFIX__/catalog:__TAG__

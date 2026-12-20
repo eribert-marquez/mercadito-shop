@@ -34,6 +34,8 @@ spec:
               app: checkout
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
       containers:
         - name: checkout
           image: __IMAGE_PREFIX__/checkout:__TAG__
